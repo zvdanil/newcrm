@@ -24,6 +24,14 @@ function toLocalDateString(date: Date | string): string {
 }
 
 /**
+ * Acquires a transaction-scoped PostgreSQL advisory lock for a given key
+ * to serialize concurrent salary recalculations on the same rate/month.
+ */
+async function acquireSalaryLock(trx: any, lockKey: string): Promise<void> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`.execute(trx)
+}
+
+/**
  * Computes the salary amount for one child given visit count and smart_per_child config.
  *
  * Ranges:
@@ -59,230 +67,245 @@ function calcSmartPerChildAmount(
 export async function recalcSmartPerChildBenefit(rateId: string, billingMonth: string): Promise<void> {
   const now = new Date().toISOString()
 
-  const [rate, config] = await Promise.all([
-    db.selectFrom('staff_rates').selectAll().where('id', '=', rateId).executeTakeFirst(),
-    db.selectFrom('staff_smart_configs').selectAll().where('rate_id', '=', rateId).executeTakeFirst(),
-  ])
+  await db.transaction().execute(async (trx) => {
+    await acquireSalaryLock(trx, `smart_per_child:${rateId}:${billingMonth}`)
 
-  if (!rate || !config || !rate.activity_id) return
+    const [rate, config] = await Promise.all([
+      trx.selectFrom('staff_rates').selectAll().where('id', '=', rateId).executeTakeFirst(),
+      trx.selectFrom('staff_smart_configs').selectAll().where('rate_id', '=', rateId).executeTakeFirst(),
+    ])
 
-  const bDate = new Date(billingMonth)
-  const bMonthStart = new Date(bDate.getFullYear(), bDate.getMonth(), 1)
-  const bMonthEnd = new Date(bDate.getFullYear(), bDate.getMonth() + 1, 0, 23, 59, 59)
+    if (!rate || !config || !rate.activity_id) return
 
-  if (
-    (rate.valid_from && new Date(rate.valid_from) > bMonthEnd) ||
-    (rate.valid_to && new Date(rate.valid_to) <= bMonthStart)
-  ) {
-    await db.updateTable('salary_transactions')
-      .set({ is_deleted: true, deleted_at: now })
-      .where('staff_id', '=', rate.staff_id)
-      .where('rate_id', '=', rateId)
-      .where('billing_month', '=', castAsDate(billingMonth))
-      .where('type', '=', 'ACCRUAL')
-      .where('is_deleted', '=', false)
+    const bDate = new Date(billingMonth)
+    const bMonthStart = new Date(bDate.getFullYear(), bDate.getMonth(), 1)
+    const bMonthEnd = new Date(bDate.getFullYear(), bDate.getMonth() + 1, 0, 23, 59, 59)
+
+    if (
+      (rate.valid_from && new Date(rate.valid_from) > bMonthEnd) ||
+      (rate.valid_to && new Date(rate.valid_to) <= bMonthStart)
+    ) {
+      await trx.updateTable('salary_transactions')
+        .set({ is_deleted: true, deleted_at: now })
+        .where('staff_id', '=', rate.staff_id)
+        .where('rate_id', '=', rateId)
+        .where('billing_month', '=', castAsDate(billingMonth))
+        .where('type', '=', 'ACCRUAL')
+        .where('is_deleted', '=', false)
+        .execute()
+      return
+    }
+
+    const cfg = {
+      attendance_threshold: Number(config.attendance_threshold),
+      starter_rate:         Number(config.starter_rate),
+      threshold_rate:       Number(config.threshold_rate),
+      base_lessons:         Number(config.base_lessons),
+      extra_lesson_price:   Number(config.extra_lesson_price),
+      trial_lesson_price:   Number(config.trial_lesson_price),
+    }
+
+    // Calculate date range for the billing month
+    const billingStart = billingMonth // 'YYYY-MM-01'
+    const startDate = new Date(billingMonth)
+    const endDate = new Date(startDate)
+    endDate.setMonth(endDate.getMonth() + 1)
+    const billingEnd = endDate.toISOString().slice(0, 10)
+
+    // Fetch all present/special marks per child, split by trial (custom_amount set) vs regular
+    const allMarks = await trx
+      .selectFrom('attendance_logs as al')
+      .innerJoin('children as c', 'c.id', 'al.child_id')
+      .select(['al.child_id', 'c.full_name', 'al.custom_amount', 'al.date'])
+      .where('al.activity_id', '=', rate.activity_id!)
+      .where('al.date', '>=', castAsDate(billingStart))
+      .where('al.date', '<', castAsDate(billingEnd))
+      .where((eb) => eb.or([
+        eb('al.status', '=', 'present'),
+        eb.and([
+          eb('al.status', '=', 'special'),
+          sql<boolean>`(${eb.ref('al.custom_amount')} IS NULL OR ${eb.ref('al.custom_amount')}::numeric >= 0)`,
+        ]),
+      ]))
+      .where((eb) => eb.or([
+        eb('al.is_no_teacher_payroll', 'is', null),
+        eb('al.is_no_teacher_payroll', '=', false),
+      ]))
       .execute()
-    return
-  }
 
-  const cfg = {
-    attendance_threshold: Number(config.attendance_threshold),
-    starter_rate:         Number(config.starter_rate),
-    threshold_rate:       Number(config.threshold_rate),
-    base_lessons:         Number(config.base_lessons),
-    extra_lesson_price:   Number(config.extra_lesson_price),
-    trial_lesson_price:   Number(config.trial_lesson_price),
-  }
+    // Group by child and date to ensure we count distinct visits (days attended)
+    const byChild = new Map<string, { name: string; standardCount: number; customSum: number; customCount: number }>()
+    const childDates = new Map<string, Map<string, { customAmount: string | null }>>()
 
-  // Calculate date range for the billing month
-  const billingStart = billingMonth // 'YYYY-MM-01'
-  const startDate = new Date(billingMonth)
-  const endDate = new Date(startDate)
-  endDate.setMonth(endDate.getMonth() + 1)
-  const billingEnd = endDate.toISOString().slice(0, 10)
-
-  // Fetch all present/special marks per child, split by trial (custom_amount set) vs regular
-  const allMarks = await db
-    .selectFrom('attendance_logs as al')
-    .innerJoin('children as c', 'c.id', 'al.child_id')
-    .select(['al.child_id', 'c.full_name', 'al.custom_amount', 'al.date'])
-    .where('al.activity_id', '=', rate.activity_id!)
-    .where('al.date', '>=', castAsDate(billingStart))
-    .where('al.date', '<', castAsDate(billingEnd))
-    .where((eb) => eb.or([
-      eb('al.status', '=', 'present'),
-      eb.and([
-        eb('al.status', '=', 'special'),
-        sql<boolean>`(${eb.ref('al.custom_amount')} IS NULL OR ${eb.ref('al.custom_amount')}::numeric >= 0)`,
-      ]),
-    ]))
-    .where((eb) => eb.or([
-      eb('al.is_no_teacher_payroll', 'is', null),
-      eb('al.is_no_teacher_payroll', '=', false),
-    ]))
-    .execute()
-
-  // Group by child and date to ensure we count distinct visits (days attended)
-  const byChild = new Map<string, { name: string; standardCount: number; customSum: number; customCount: number }>()
-  const childDates = new Map<string, Map<string, { customAmount: string | null }>>()
-
-  for (const m of allMarks) {
-    if (!byChild.has(m.child_id)) {
-      byChild.set(m.child_id, { name: m.full_name, standardCount: 0, customSum: 0, customCount: 0 })
-    }
-    
-    if (!childDates.has(m.child_id)) {
-      childDates.set(m.child_id, new Map())
-    }
-    const dates = childDates.get(m.child_id)!
-    const dateKey = toLocalDateString(m.date)
-    
-    // If multiple marks on the same day, prioritize the one with custom_amount
-    if (!dates.has(dateKey) || (m.custom_amount !== null && dates.get(dateKey)?.customAmount === null)) {
-      dates.set(dateKey, { customAmount: m.custom_amount })
-    }
-  }
-
-  // Now aggregate the distinct daily visits into the byChild map
-  for (const [childId, dates] of childDates.entries()) {
-    const entry = byChild.get(childId)!
-    for (const visit of dates.values()) {
-      if (visit.customAmount !== null) {
-        const val = Number(visit.customAmount)
-        entry.customSum += isNaN(val) ? 0 : val
-        entry.customCount++
-      } else {
-        entry.standardCount++
+    for (const m of allMarks) {
+      if (!byChild.has(m.child_id)) {
+        byChild.set(m.child_id, { name: m.full_name, standardCount: 0, customSum: 0, customCount: 0 })
+      }
+      
+      if (!childDates.has(m.child_id)) {
+        childDates.set(m.child_id, new Map())
+      }
+      const dates = childDates.get(m.child_id)!
+      const dateKey = toLocalDateString(m.date)
+      
+      // If multiple marks on the same day, prioritize the one with custom_amount
+      if (!dates.has(dateKey) || (m.custom_amount !== null && dates.get(dateKey)?.customAmount === null)) {
+        dates.set(dateKey, { customAmount: m.custom_amount })
       }
     }
-  }
 
-  type ChildMode = 'trial' | 'regular' | 'none'
-  type ChildRange = 'none' | 'starter' | 'base' | 'extra'
-
-  const children = Array.from(byChild.entries()).map(([child_id, { name, standardCount, customSum, customCount }]) => {
-    let mode: ChildMode
-    let amount: number
-    let range: ChildRange = 'none'
-
-    const totalVisits = standardCount + customCount
-
-    if (customCount > 0) {
-      // Any manual mark triggers trial mode for the whole child
-      mode = 'trial'
-      amount = totalVisits * cfg.trial_lesson_price
-      range = totalVisits > 0 ? 'starter' : 'none'
-    } else if (standardCount > 0) {
-      // Only standard marks -> regular tiered formula
-      mode = 'regular'
-      amount = calcSmartPerChildAmount(standardCount, cfg)
-      
-      if (totalVisits === 0)                             range = 'none'
-      else if (totalVisits < cfg.attendance_threshold)   range = 'starter'
-      else if (totalVisits <= cfg.base_lessons)          range = 'base'
-      else                                               range = 'extra'
-    } else {
-      mode = 'none'
-      amount = 0
-      range = 'none'
-    }
-
-    return { 
-      child_id, 
-      child_name: name, 
-      standardCount, 
-      customCount, 
-      customSum, 
-      mode, 
-      range, 
-      amount: Math.round(amount * 100) / 100 
-    }
-  })
-
-  const totalGross = Math.round(children.reduce((s, c) => s + c.amount, 0) * 100) / 100
-
-  const existingAccrual = await db
-    .selectFrom('salary_transactions')
-    .select(['id', 'gross_amount', 'deduction_pct'])
-    .where('staff_id',    '=', rate.staff_id)
-    .where('rate_id',     '=', rateId)
-    .where('billing_month', '=', castAsDate(billingMonth))
-    .where('type',        '=', 'ACCRUAL')
-    .where('is_deleted',  '=', false)
-    .executeTakeFirst()
-
-  const childLines = children
-    .filter(c => c.amount > 0)
-    .map(c => {
-      const total = c.standardCount + c.customCount
-      let detail = ''
-      if (c.customCount > 0) {
-        detail = c.standardCount > 0 
-          ? `${c.standardCount} ст. + ${c.customCount} спец.` 
-          : `${c.customCount} спец.`
-      } else {
-        if (total < cfg.attendance_threshold) {
-          detail = `відвід <= ${cfg.attendance_threshold} (ставка ${cfg.starter_rate})`
+    // Now aggregate the distinct daily visits into the byChild map
+    for (const [childId, dates] of childDates.entries()) {
+      const entry = byChild.get(childId)!
+      for (const visit of dates.values()) {
+        if (visit.customAmount !== null) {
+          const val = Number(visit.customAmount)
+          entry.customSum += isNaN(val) ? 0 : val
+          entry.customCount++
         } else {
-          detail = `відвід >= ${cfg.attendance_threshold} (ставка ${cfg.threshold_rate})`
+          entry.standardCount++
         }
       }
-      return `${c.child_name}: ${detail} → ${c.amount.toFixed(2)} грн`
-    })
-    .join('; ')
-  const noteStr = `Смарт за дитину. ${childLines}`
-
-  const meta = {
-    source:   'smart_per_child',
-    children,
-    total:    totalGross,
-    config:   cfg,
-  }
-
-  if (totalGross <= 0) {
-    if (existingAccrual) {
-      await db.updateTable('salary_transactions')
-        .set({ is_deleted: true, deleted_at: now })
-        .where('id', '=', existingAccrual.id)
-        .execute()
     }
-    return
-  }
 
-  if (!existingAccrual) {
-    await db.insertInto('salary_transactions').values({
-      staff_id:         rate.staff_id,
-      rate_id:          rateId,
-      activity_id:      rate.activity_id,
-      type:             'ACCRUAL',
-      gross_amount:     totalGross,
-      deduction_pct:    rate.deduction_pct,
-      transaction_date: billingMonth,
-      billing_month:    billingMonth,
-      note:             noteStr,
-      metadata_json:    meta,
-    }).execute()
-  } else if (
-    Math.abs(Number(existingAccrual.gross_amount) - totalGross) > 0.001 ||
-    Math.abs(Number(existingAccrual.deduction_pct) - Number(rate.deduction_pct)) > 0.001
-  ) {
-    await db.updateTable('salary_transactions')
-      .set({ is_deleted: true, deleted_at: now })
-      .where('id', '=', existingAccrual.id)
+    type ChildMode = 'trial' | 'regular' | 'none'
+    type ChildRange = 'none' | 'starter' | 'base' | 'extra'
+
+    const children = Array.from(byChild.entries()).map(([child_id, { name, standardCount, customSum, customCount }]) => {
+      let mode: ChildMode
+      let amount: number
+      let range: ChildRange = 'none'
+
+      const totalVisits = standardCount + customCount
+
+      if (customCount > 0) {
+        // Any manual mark triggers trial mode for the whole child
+        mode = 'trial'
+        amount = totalVisits * cfg.trial_lesson_price
+        range = totalVisits > 0 ? 'starter' : 'none'
+      } else if (standardCount > 0) {
+        // Only standard marks -> regular tiered formula
+        mode = 'regular'
+        amount = calcSmartPerChildAmount(standardCount, cfg)
+        
+        if (totalVisits === 0)                             range = 'none'
+        else if (totalVisits < cfg.attendance_threshold)   range = 'starter'
+        else if (totalVisits <= cfg.base_lessons)          range = 'base'
+        else                                               range = 'extra'
+      } else {
+        mode = 'none'
+        amount = 0
+        range = 'none'
+      }
+
+      return { 
+        child_id, 
+        child_name: name, 
+        standardCount, 
+        customCount, 
+        customSum, 
+        mode, 
+        range, 
+        amount: Math.round(amount * 100) / 100 
+      }
+    })
+
+    const totalGross = Math.round(children.reduce((s, c) => s + c.amount, 0) * 100) / 100
+
+    const existingAccruals = await trx
+      .selectFrom('salary_transactions')
+      .select(['id', 'gross_amount', 'deduction_pct'])
+      .where('staff_id',      '=', rate.staff_id)
+      .where('rate_id',       '=', rateId)
+      .where('billing_month', '=', castAsDate(billingMonth))
+      .where('type',          '=', 'ACCRUAL')
+      .where('is_deleted',    '=', false)
+      .orderBy('created_at', 'desc')
       .execute()
-    await db.insertInto('salary_transactions').values({
-      staff_id:         rate.staff_id,
-      rate_id:          rateId,
-      activity_id:      rate.activity_id,
-      type:             'ACCRUAL',
-      gross_amount:     totalGross,
-      deduction_pct:    rate.deduction_pct,
-      transaction_date: billingMonth,
-      billing_month:    billingMonth,
-      note:             noteStr,
-      metadata_json:    meta,
-    }).execute()
-  }
+
+    const childLines = children
+      .filter(c => c.amount > 0)
+      .map(c => {
+        const total = c.standardCount + c.customCount
+        let detail = ''
+        if (c.customCount > 0) {
+          detail = c.standardCount > 0 
+            ? `${c.standardCount} ст. + ${c.customCount} спец.` 
+            : `${c.customCount} спец.`
+        } else {
+          if (total < cfg.attendance_threshold) {
+            detail = `відвід <= ${cfg.attendance_threshold} (ставка ${cfg.starter_rate})`
+          } else {
+            detail = `відвід >= ${cfg.attendance_threshold} (ставка ${cfg.threshold_rate})`
+          }
+        }
+        return `${c.child_name}: ${detail} → ${c.amount.toFixed(2)} грн`
+      })
+      .join('; ')
+    const noteStr = `Смарт за дитину. ${childLines}`
+
+    const meta = {
+      source:   'smart_per_child',
+      children,
+      total:    totalGross,
+      config:   cfg,
+    }
+
+    if (totalGross <= 0) {
+      if (existingAccruals.length > 0) {
+        await trx.updateTable('salary_transactions')
+          .set({ is_deleted: true, deleted_at: now })
+          .where('id', 'in', existingAccruals.map(a => a.id))
+          .execute()
+      }
+      return
+    }
+
+    if (existingAccruals.length === 0) {
+      await trx.insertInto('salary_transactions').values({
+        staff_id:         rate.staff_id,
+        rate_id:          rateId,
+        activity_id:      rate.activity_id,
+        type:             'ACCRUAL',
+        gross_amount:     totalGross,
+        deduction_pct:    rate.deduction_pct,
+        transaction_date: billingMonth,
+        billing_month:    billingMonth,
+        note:             noteStr,
+        metadata_json:    meta,
+      }).execute()
+    } else {
+      const primary = existingAccruals[0]
+      const needsRecreate =
+        existingAccruals.length > 1 ||
+        Math.abs(Number(primary.gross_amount) - totalGross) > 0.001 ||
+        Math.abs(Number(primary.deduction_pct) - Number(rate.deduction_pct)) > 0.001
+
+      if (needsRecreate) {
+        await trx.updateTable('salary_transactions')
+          .set({ is_deleted: true, deleted_at: now })
+          .where('id', 'in', existingAccruals.map(a => a.id))
+          .execute()
+        await trx.insertInto('salary_transactions').values({
+          staff_id:         rate.staff_id,
+          rate_id:          rateId,
+          activity_id:      rate.activity_id,
+          type:             'ACCRUAL',
+          gross_amount:     totalGross,
+          deduction_pct:    rate.deduction_pct,
+          transaction_date: billingMonth,
+          billing_month:    billingMonth,
+          note:             noteStr,
+          metadata_json:    meta,
+        }).execute()
+      } else {
+        await trx.updateTable('salary_transactions')
+          .set({ note: noteStr, metadata_json: meta })
+          .where('id', '=', primary.id)
+          .execute()
+      }
+    }
+  })
 }
 
 
@@ -411,10 +434,10 @@ async function revenueForActivityDate(activityId: string, dateObj: Date | string
 }
 
 /** Returns total child billing revenue for an activity in a billing month. */
-async function revenueForActivityMonth(activityId: string, billingStart: Date | string): Promise<number> {
-  const result = await db
+async function revenueForActivityMonth(activityId: string, billingStart: Date | string, executor: any = db): Promise<number> {
+  const result = await executor
     .selectFrom('transactions')
-    .select((eb) => eb.fn.sum<string>('amount').as('total'))
+    .select((eb: any) => eb.fn.sum('amount').as('total'))
     .where('activity_id', '=', activityId)
     .where('billing_month', '=', castAsDate(billingStart))
     .where('type', '=', 'ACCRUAL')
@@ -731,113 +754,122 @@ export async function recalcStaffAccruals(activityId: string, date: string): Pro
 export async function recalcSmartStaffBenefit(rateId: string, billingMonth: string): Promise<void> {
   const now = new Date().toISOString()
 
-  const [rate, config] = await Promise.all([
-    db.selectFrom('staff_rates').selectAll().where('id', '=', rateId).executeTakeFirst(),
-    db.selectFrom('staff_smart_configs').selectAll().where('rate_id', '=', rateId).executeTakeFirst(),
-  ])
+  await db.transaction().execute(async (trx) => {
+    await acquireSalaryLock(trx, `smart_staff:${rateId}:${billingMonth}`)
 
-  if (!rate || !config || !rate.activity_id) return
+    const [rate, config] = await Promise.all([
+      trx.selectFrom('staff_rates').selectAll().where('id', '=', rateId).executeTakeFirst(),
+      trx.selectFrom('staff_smart_configs').selectAll().where('rate_id', '=', rateId).executeTakeFirst(),
+    ])
 
-  const bDate = new Date(billingMonth)
-  const bMonthStart = new Date(bDate.getFullYear(), bDate.getMonth(), 1)
-  const bMonthEnd = new Date(bDate.getFullYear(), bDate.getMonth() + 1, 0, 23, 59, 59)
+    if (!rate || !config || !rate.activity_id) return
 
-  if (
-    (rate.valid_from && new Date(rate.valid_from) > bMonthEnd) ||
-    (rate.valid_to && new Date(rate.valid_to) <= bMonthStart)
-  ) {
-    await db.updateTable('salary_transactions')
-      .set({ is_deleted: true, deleted_at: now })
+    const bDate = new Date(billingMonth)
+    const bMonthStart = new Date(bDate.getFullYear(), bDate.getMonth(), 1)
+    const bMonthEnd = new Date(bDate.getFullYear(), bDate.getMonth() + 1, 0, 23, 59, 59)
+
+    if (
+      (rate.valid_from && new Date(rate.valid_from) > bMonthEnd) ||
+      (rate.valid_to && new Date(rate.valid_to) <= bMonthStart)
+    ) {
+      await trx.updateTable('salary_transactions')
+        .set({ is_deleted: true, deleted_at: now })
+        .where('staff_id', '=', rate.staff_id)
+        .where('rate_id', '=', rateId)
+        .where('billing_month', '=', castAsDate(billingMonth))
+        .where('type', '=', 'CORRECTION')
+        .where('is_deleted', '=', false)
+        .execute()
+      return
+    }
+
+    const startDate = new Date(billingMonth)
+    const endDate = new Date(startDate)
+    endDate.setMonth(endDate.getMonth() + 1)
+    const billingEnd = toLocalDateString(endDate)
+
+    const absenceResult = await trx
+      .selectFrom('attendance_logs')
+      .select((eb) => eb.fn.countAll<number>().as('cnt'))
+      .where('activity_id', '=', rate.activity_id)
+      .where('date', '>=', castAsDate(billingMonth))
+      .where('date', '<', castAsDate(billingEnd))
+      .where('status', 'in', ['absent_excused', 'absent_excused_30', 'absent_unexcused'])
+      .executeTakeFirst()
+
+    const absences = Number(absenceResult?.cnt ?? 0)
+    const baseAmount = Number(rate.rate_value) * config.base_lessons
+    const thresholdRate = Number(config.threshold_rate)
+
+    const existingAccrual = await trx
+      .selectFrom('salary_transactions')
+      .select('gross_amount')
+      .where('staff_id', '=', rate.staff_id)
+      .where('rate_id', '=', rateId)
+      .where('billing_month', '=', castAsDate(billingMonth))
+      .where('type', '=', 'ACCRUAL')
+      .where('is_deleted', '=', false)
+      .executeTakeFirst()
+
+    const existingCorrections = await trx
+      .selectFrom('salary_transactions')
+      .select(['id', 'gross_amount', 'deduction_pct'])
       .where('staff_id', '=', rate.staff_id)
       .where('rate_id', '=', rateId)
       .where('billing_month', '=', castAsDate(billingMonth))
       .where('type', '=', 'CORRECTION')
       .where('is_deleted', '=', false)
+      .orderBy('created_at', 'desc')
       .execute()
-    return
-  }
 
-  const startDate = new Date(billingMonth)
-  const endDate = new Date(startDate)
-  endDate.setMonth(endDate.getMonth() + 1)
-  const billingEnd = toLocalDateString(endDate)
-
-  const absenceResult = await db
-    .selectFrom('attendance_logs')
-    .select((eb) => eb.fn.countAll<number>().as('cnt'))
-    .where('activity_id', '=', rate.activity_id)
-    .where('date', '>=', castAsDate(billingMonth))
-    .where('date', '<', castAsDate(billingEnd))
-    .where('status', 'in', ['absent_excused', 'absent_excused_30', 'absent_unexcused'])
-    .executeTakeFirst()
-
-  const absences = Number(absenceResult?.cnt ?? 0)
-  const baseAmount = Number(rate.rate_value) * config.base_lessons
-  const thresholdRate = Number(config.threshold_rate)
-
-  const existingAccrual = await db
-    .selectFrom('salary_transactions')
-    .select('gross_amount')
-    .where('staff_id', '=', rate.staff_id)
-    .where('rate_id', '=', rateId)
-    .where('billing_month', '=', castAsDate(billingMonth))
-    .where('type', '=', 'ACCRUAL')
-    .where('is_deleted', '=', false)
-    .executeTakeFirst()
-
-  const existingCorrection = await db
-    .selectFrom('salary_transactions')
-    .select(['id', 'gross_amount', 'deduction_pct'])
-    .where('staff_id', '=', rate.staff_id)
-    .where('rate_id', '=', rateId)
-    .where('billing_month', '=', castAsDate(billingMonth))
-    .where('type', '=', 'CORRECTION')
-    .where('is_deleted', '=', false)
-    .executeTakeFirst()
-
-  if (absences >= config.absence_threshold) {
-    const correction = Math.round((thresholdRate - baseAmount) * 100) / 100
-    if (!existingCorrection) {
-      if (!existingAccrual) return
-      await db.insertInto('salary_transactions').values({
-        staff_id:         rate.staff_id,
-        rate_id:          rateId,
-        activity_id:      rate.activity_id,
-        type:             'CORRECTION',
-        gross_amount:     correction,
-        deduction_pct:    rate.deduction_pct,
-        transaction_date: billingMonth,
-        billing_month:    billingMonth,
-        note:             `Смарт коригування: пропусків ${absences} ≥ ${config.absence_threshold}`,
-        metadata_json:    { source: 'smart_staff', absences, threshold: config.absence_threshold, threshold_rate: thresholdRate },
-      }).execute()
-    } else if (
-      Math.abs(Number(existingCorrection.gross_amount) - correction) > 0.001 ||
-      Math.abs(Number(existingCorrection.deduction_pct) - Number(rate.deduction_pct)) > 0.001
-    ) {
-      await db.updateTable('salary_transactions')
+    if (absences >= config.absence_threshold) {
+      const correction = Math.round((thresholdRate - baseAmount) * 100) / 100
+      if (existingCorrections.length === 0) {
+        if (!existingAccrual) return
+        await trx.insertInto('salary_transactions').values({
+          staff_id:         rate.staff_id,
+          rate_id:          rateId,
+          activity_id:      rate.activity_id,
+          type:             'CORRECTION',
+          gross_amount:     correction,
+          deduction_pct:    rate.deduction_pct,
+          transaction_date: billingMonth,
+          billing_month:    billingMonth,
+          note:             `Смарт коригування: пропусків ${absences} ≥ ${config.absence_threshold}`,
+          metadata_json:    { source: 'smart_staff', absences, threshold: config.absence_threshold, threshold_rate: thresholdRate },
+        }).execute()
+      } else {
+        const primary = existingCorrections[0]
+        if (
+          existingCorrections.length > 1 ||
+          Math.abs(Number(primary.gross_amount) - correction) > 0.001 ||
+          Math.abs(Number(primary.deduction_pct) - Number(rate.deduction_pct)) > 0.001
+        ) {
+          await trx.updateTable('salary_transactions')
+            .set({ is_deleted: true, deleted_at: now })
+            .where('id', 'in', existingCorrections.map(c => c.id))
+            .execute()
+          await trx.insertInto('salary_transactions').values({
+            staff_id:         rate.staff_id,
+            rate_id:          rateId,
+            activity_id:      rate.activity_id,
+            type:             'CORRECTION',
+            gross_amount:     correction,
+            deduction_pct:    rate.deduction_pct,
+            transaction_date: billingMonth,
+            billing_month:    billingMonth,
+            note:             `Смарт коригування: пропусків ${absences} ≥ ${config.absence_threshold}`,
+            metadata_json:    { source: 'smart_staff', absences, threshold: config.absence_threshold, threshold_rate: thresholdRate },
+          }).execute()
+        }
+      }
+    } else if (existingCorrections.length > 0) {
+      await trx.updateTable('salary_transactions')
         .set({ is_deleted: true, deleted_at: now })
-        .where('id', '=', existingCorrection.id)
+        .where('id', 'in', existingCorrections.map(c => c.id))
         .execute()
-      await db.insertInto('salary_transactions').values({
-        staff_id:         rate.staff_id,
-        rate_id:          rateId,
-        activity_id:      rate.activity_id,
-        type:             'CORRECTION',
-        gross_amount:     correction,
-        deduction_pct:    rate.deduction_pct,
-        transaction_date: billingMonth,
-        billing_month:    billingMonth,
-        note:             `Смарт коригування: пропусків ${absences} ≥ ${config.absence_threshold}`,
-        metadata_json:    { source: 'smart_staff', absences, threshold: config.absence_threshold, threshold_rate: thresholdRate },
-      }).execute()
     }
-  } else if (existingCorrection) {
-    await db.updateTable('salary_transactions')
-      .set({ is_deleted: true, deleted_at: now })
-      .where('id', '=', existingCorrection.id)
-      .execute()
-  }
+  })
 }
 
 /**
@@ -860,41 +892,45 @@ export async function runFixedMonthlyAccruals(billingMonth: string): Promise<voi
     .execute()
 
   for (const rate of rates) {
-    const existing = await db
-      .selectFrom('salary_transactions')
-      .select('id')
-      .where('staff_id',    '=', rate.staff_id)
-      .where('rate_id',     '=', rate.id)
-      .where('billing_month', '=', castAsDate(billingMonth))
-      .where('type',        '=', 'ACCRUAL')
-      .where('is_deleted',  '=', false)
-      .executeTakeFirst()
+    await db.transaction().execute(async (trx) => {
+      await acquireSalaryLock(trx, `fixed_monthly:${rate.id}:${billingMonth}`)
 
-    if (existing) continue
+      const existing = await trx
+        .selectFrom('salary_transactions')
+        .select('id')
+        .where('staff_id',    '=', rate.staff_id)
+        .where('rate_id',     '=', rate.id)
+        .where('billing_month', '=', castAsDate(billingMonth))
+        .where('type',        '=', 'ACCRUAL')
+        .where('is_deleted',  '=', false)
+        .executeTakeFirst()
 
-    const rv = Number(rate.rate_value)
-    let gross = rv
-    let meta: Record<string, unknown> = { source: 'auto_fixed_monthly', rate_value: rv }
+      if (existing) return
 
-    if (rate.value_mode === 'percent_of_revenue' && rate.activity_id) {
-      const revenue = await revenueForActivityMonth(rate.activity_id, billingObj)
-      gross = Math.round(revenue * rv / 100 * 100) / 100
-      meta  = { source: 'auto_fixed_monthly_pct', revenue, rate_pct: rv }
-    }
+      const rv = Number(rate.rate_value)
+      let gross = rv
+      let meta: Record<string, unknown> = { source: 'auto_fixed_monthly', rate_value: rv }
 
-    if (gross <= 0) continue
+      if (rate.value_mode === 'percent_of_revenue' && rate.activity_id) {
+        const revenue = await revenueForActivityMonth(rate.activity_id, billingObj, trx)
+        gross = Math.round(revenue * rv / 100 * 100) / 100
+        meta  = { source: 'auto_fixed_monthly_pct', revenue, rate_pct: rv }
+      }
 
-    await db.insertInto('salary_transactions').values({
-      staff_id:         rate.staff_id,
-      rate_id:          rate.id,
-      activity_id:      rate.activity_id ?? null,
-      type:             'ACCRUAL',
-      gross_amount:     gross,
-      deduction_pct:    rate.deduction_pct,
-      transaction_date: billingMonth,
-      billing_month:    billingMonth,
-      metadata_json:    meta,
-    }).execute()
+      if (gross <= 0) return
+
+      await trx.insertInto('salary_transactions').values({
+        staff_id:         rate.staff_id,
+        rate_id:          rate.id,
+        activity_id:      rate.activity_id ?? null,
+        type:             'ACCRUAL',
+        gross_amount:     gross,
+        deduction_pct:    rate.deduction_pct,
+        transaction_date: billingMonth,
+        billing_month:    billingMonth,
+        metadata_json:    meta,
+      }).execute()
+    })
   }
 }
 
@@ -916,31 +952,35 @@ export async function runSmartStaffAccruals(billingMonth: string): Promise<void>
     .execute()
 
   for (const rate of rates) {
-    const existing = await db
-      .selectFrom('salary_transactions')
-      .select('id')
-      .where('staff_id', '=', rate.staff_id)
-      .where('rate_id', '=', rate.id)
-      .where('billing_month', '=', castAsDate(billingMonth))
-      .where('type', '=', 'ACCRUAL')
-      .where('is_deleted', '=', false)
-      .executeTakeFirst()
+    await db.transaction().execute(async (trx) => {
+      await acquireSalaryLock(trx, `smart_staff_accrual:${rate.id}:${billingMonth}`)
 
-    if (!existing) {
-      const baseAmount = Math.round(Number(rate.rate_value) * rate.base_lessons * 100) / 100
+      const existing = await trx
+        .selectFrom('salary_transactions')
+        .select('id')
+        .where('staff_id', '=', rate.staff_id)
+        .where('rate_id', '=', rate.id)
+        .where('billing_month', '=', castAsDate(billingMonth))
+        .where('type', '=', 'ACCRUAL')
+        .where('is_deleted', '=', false)
+        .executeTakeFirst()
 
-      await db.insertInto('salary_transactions').values({
-        staff_id:         rate.staff_id,
-        rate_id:          rate.id,
-        activity_id:      rate.activity_id ?? null,
-        type:             'ACCRUAL',
-        gross_amount:     baseAmount,
-        deduction_pct:    rate.deduction_pct,
-        transaction_date: billingMonth,
-        billing_month:    billingMonth,
-        metadata_json:    { source: 'auto_smart', base_rate: Number(rate.rate_value), base_lessons: rate.base_lessons },
-      }).execute()
-    }
+      if (!existing) {
+        const baseAmount = Math.round(Number(rate.rate_value) * rate.base_lessons * 100) / 100
+
+        await trx.insertInto('salary_transactions').values({
+          staff_id:         rate.staff_id,
+          rate_id:          rate.id,
+          activity_id:      rate.activity_id ?? null,
+          type:             'ACCRUAL',
+          gross_amount:     baseAmount,
+          deduction_pct:    rate.deduction_pct,
+          transaction_date: billingMonth,
+          billing_month:    billingMonth,
+          metadata_json:    { source: 'auto_smart', base_rate: Number(rate.rate_value), base_lessons: rate.base_lessons },
+        }).execute()
+      }
+    })
     
     // Always trigger recalculation of corrections and per-child benefits
     // to ensure the month is fully up-to-date.
@@ -1022,67 +1062,76 @@ export async function recalcFixedMonthlyAccruals(staffId: string, billingMonth: 
     .execute()
 
   for (const rate of rates) {
-    const existing = await db
-      .selectFrom('salary_transactions')
-      .select(['id', 'gross_amount', 'deduction_pct'])
-      .where('staff_id',    '=', rate.staff_id)
-      .where('rate_id',     '=', rate.id)
-      .where('billing_month', '=', castAsDate(billingMonth))
-      .where('type',        '=', 'ACCRUAL')
-      .where('is_deleted',  '=', false)
-      .executeTakeFirst()
+    await db.transaction().execute(async (trx) => {
+      await acquireSalaryLock(trx, `fixed_monthly:${rate.id}:${billingMonth}`)
 
-    const rv = Number(rate.rate_value)
-    let gross = rv
-    let meta: Record<string, unknown> = { source: 'auto_fixed_monthly', rate_value: rv }
-
-    if (rate.value_mode === 'percent_of_revenue' && rate.activity_id) {
-      const revenue = await revenueForActivityMonth(rate.activity_id, billingObj)
-      gross = Math.round(revenue * rv / 100 * 100) / 100
-      meta  = { source: 'auto_fixed_monthly_pct', revenue, rate_pct: rv }
-    }
-
-    if (gross <= 0) {
-      if (existing) {
-        await db.updateTable('salary_transactions')
-          .set({ is_deleted: true, deleted_at: now })
-          .where('id', '=', existing.id)
-          .execute()
-      }
-      continue
-    }
-
-    if (!existing) {
-      await db.insertInto('salary_transactions').values({
-        staff_id:         rate.staff_id,
-        rate_id:          rate.id,
-        activity_id:      rate.activity_id ?? null,
-        type:             'ACCRUAL',
-        gross_amount:     gross,
-        deduction_pct:    rate.deduction_pct,
-        transaction_date: billingMonth,
-        billing_month:    billingMonth,
-        metadata_json:    meta,
-      }).execute()
-    } else if (
-      Math.abs(Number(existing.gross_amount) - gross) > 0.001 ||
-      Math.abs(Number(existing.deduction_pct) - Number(rate.deduction_pct)) > 0.001
-    ) {
-      await db.updateTable('salary_transactions')
-        .set({ is_deleted: true, deleted_at: now })
-        .where('id', '=', existing.id)
+      const existingAccruals = await trx
+        .selectFrom('salary_transactions')
+        .select(['id', 'gross_amount', 'deduction_pct'])
+        .where('staff_id',    '=', rate.staff_id)
+        .where('rate_id',     '=', rate.id)
+        .where('billing_month', '=', castAsDate(billingMonth))
+        .where('type',        '=', 'ACCRUAL')
+        .where('is_deleted',  '=', false)
+        .orderBy('created_at', 'desc')
         .execute()
-      await db.insertInto('salary_transactions').values({
-        staff_id:         rate.staff_id,
-        rate_id:          rate.id,
-        activity_id:      rate.activity_id ?? null,
-        type:             'ACCRUAL',
-        gross_amount:     gross,
-        deduction_pct:    rate.deduction_pct,
-        transaction_date: billingMonth,
-        billing_month:    billingMonth,
-        metadata_json:    meta,
-      }).execute()
-    }
+
+      const rv = Number(rate.rate_value)
+      let gross = rv
+      let meta: Record<string, unknown> = { source: 'auto_fixed_monthly', rate_value: rv }
+
+      if (rate.value_mode === 'percent_of_revenue' && rate.activity_id) {
+        const revenue = await revenueForActivityMonth(rate.activity_id, billingObj, trx)
+        gross = Math.round(revenue * rv / 100 * 100) / 100
+        meta  = { source: 'auto_fixed_monthly_pct', revenue, rate_pct: rv }
+      }
+
+      if (gross <= 0) {
+        if (existingAccruals.length > 0) {
+          await trx.updateTable('salary_transactions')
+            .set({ is_deleted: true, deleted_at: now })
+            .where('id', 'in', existingAccruals.map(a => a.id))
+            .execute()
+        }
+        return
+      }
+
+      if (existingAccruals.length === 0) {
+        await trx.insertInto('salary_transactions').values({
+          staff_id:         rate.staff_id,
+          rate_id:          rate.id,
+          activity_id:      rate.activity_id ?? null,
+          type:             'ACCRUAL',
+          gross_amount:     gross,
+          deduction_pct:    rate.deduction_pct,
+          transaction_date: billingMonth,
+          billing_month:    billingMonth,
+          metadata_json:    meta,
+        }).execute()
+      } else {
+        const primary = existingAccruals[0]
+        if (
+          existingAccruals.length > 1 ||
+          Math.abs(Number(primary.gross_amount) - gross) > 0.001 ||
+          Math.abs(Number(primary.deduction_pct) - Number(rate.deduction_pct)) > 0.001
+        ) {
+          await trx.updateTable('salary_transactions')
+            .set({ is_deleted: true, deleted_at: now })
+            .where('id', 'in', existingAccruals.map(a => a.id))
+            .execute()
+          await trx.insertInto('salary_transactions').values({
+            staff_id:         rate.staff_id,
+            rate_id:          rate.id,
+            activity_id:      rate.activity_id ?? null,
+            type:             'ACCRUAL',
+            gross_amount:     gross,
+            deduction_pct:    rate.deduction_pct,
+            transaction_date: billingMonth,
+            billing_month:    billingMonth,
+            metadata_json:    meta,
+          }).execute()
+        }
+      }
+    })
   }
 }

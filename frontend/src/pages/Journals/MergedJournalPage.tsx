@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, memo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { mergedJournalsApi } from '../../api/mergedJournals.api'
@@ -356,8 +356,16 @@ export function MergedJournalPage() {
     onSuccess: () => { invalidate(); setDialogTarget(null) },
   })
 
+  const pendingQuickMarksRef = useRef<Set<string>>(new Set())
+
   const handleQuickMark = useCallback((enrollmentId: string, dateStr: string) => {
-    markMutation.mutate({ enrollmentId, dateStr, status: 'present' })
+    const key = `${enrollmentId}::${dateStr}`
+    if (pendingQuickMarksRef.current.has(key)) return
+    pendingQuickMarksRef.current.add(key)
+    markMutation.mutate(
+      { enrollmentId, dateStr, status: 'present' },
+      { onSettled: () => { pendingQuickMarksRef.current.delete(key) } }
+    )
   }, [markMutation])
 
   const mj         = data?.merged_journal

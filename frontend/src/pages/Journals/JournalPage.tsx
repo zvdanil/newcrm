@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, memo } from 'react'
+import React, { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { attendanceApi } from '../../api/attendance.api'
@@ -474,8 +474,16 @@ export function JournalPage() {
   }, [data, groupTeachers, groupMarkMutation])
 
 
+  const pendingQuickMarksRef = useRef<Set<string>>(new Set())
+
   const handleMarkQuick = useCallback((enrollmentId: string, dateStr: string) => {
-    markMutation.mutate({ enrollment_id: enrollmentId, date: dateStr, status: 'present' })
+    const key = `${enrollmentId}::${dateStr}`
+    if (pendingQuickMarksRef.current.has(key)) return
+    pendingQuickMarksRef.current.add(key)
+    markMutation.mutate(
+      { enrollment_id: enrollmentId, date: dateStr, status: 'present' },
+      { onSettled: () => { pendingQuickMarksRef.current.delete(key) } }
+    )
     triggerAutoGroup(dateStr)
   }, [markMutation, triggerAutoGroup])
 
