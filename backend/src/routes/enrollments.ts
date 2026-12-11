@@ -477,15 +477,17 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
     async (req, reply) => {
       const { new_account_id, update_future = false, force = false } = req.body
       const from_month = req.body.from_month
-      const to_month   = req.body.to_month ?? from_month
+      const explicit_to_month = req.body.to_month || undefined
+      const isOpenEnded = !explicit_to_month && update_future
+      const to_month = explicit_to_month ?? (isOpenEnded ? null : from_month)
 
       if (!new_account_id || !from_month) {
         return reply.status(400).send({ error: 'BadRequest', message: 'new_account_id та from_month є обовʼязковими' })
       }
-      if (!/^\d{4}-\d{2}-01$/.test(from_month) || !/^\d{4}-\d{2}-01$/.test(to_month)) {
+      if (!/^\d{4}-\d{2}-01$/.test(from_month) || (to_month !== null && !/^\d{4}-\d{2}-01$/.test(to_month))) {
         return reply.status(400).send({ error: 'BadRequest', message: 'from_month та to_month мають бути у форматі YYYY-MM-01' })
       }
-      if (to_month < from_month) {
+      if (to_month !== null && to_month < from_month) {
         return reply.status(400).send({ error: 'BadRequest', message: 'to_month не може бути раніше from_month' })
       }
 
@@ -497,30 +499,28 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
         return reply.status(400).send({ error: 'BadRequest', message: 'Новий рахунок збігається з поточним' })
       }
 
-      // Build list of billing months in the range
-      const months: string[] = []
-      const cur = new Date(from_month)
-      const end = new Date(to_month)
-      while (cur <= end) {
-        months.push(`${cur.getUTCFullYear()}-${String(cur.getUTCMonth() + 1).padStart(2, '0')}-01`)
-        cur.setUTCMonth(cur.getUTCMonth() + 1)
+      let toMonthEndStr: string | null = null
+      if (to_month) {
+        const [toY, toM] = to_month.split('-').map(Number)
+        const lastDayNum = new Date(Date.UTC(toY, toM, 0)).getUTCDate()
+        toMonthEndStr = `${to_month.slice(0, 7)}-${String(lastDayNum).padStart(2, '0')}`
       }
 
       // Check for PAYMENT transactions on old account in the period
       if (!force) {
-        const [toY, toM] = to_month.split('-').map(Number)
-        const lastDayNum = new Date(Date.UTC(toY, toM, 0)).getUTCDate()
-        const toMonthEndStr = `${to_month.slice(0, 7)}-${String(lastDayNum).padStart(2, '0')}`
-
-        const payments = await db.selectFrom('transactions')
+        let paymentsQuery = db.selectFrom('transactions')
           .select(['id', 'transaction_date', 'amount', 'note'])
           .where('child_id', '=', enrollment.child_id)
           .where('account_id', '=', old_account_id)
           .where('type', '=', 'PAYMENT')
           .where('is_deleted', '=', false)
           .where('transaction_date', '>=', castAsDate(from_month))
-          .where('transaction_date', '<=', castAsDate(toMonthEndStr))
-          .execute()
+
+        if (toMonthEndStr) {
+          paymentsQuery = paymentsQuery.where('transaction_date', '<=', castAsDate(toMonthEndStr))
+        }
+
+        const payments = await paymentsQuery.execute()
 
         if (payments.length > 0) {
           return reply.status(409).send({
@@ -540,53 +540,58 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
       const now = new Date().toISOString()
       let movedCount = 0
 
-      for (const month of months) {
-        const [y, m] = month.split('-').map(Number)
-        const lastDayOfMonth = new Date(Date.UTC(y, m, 0)).getUTCDate()
-        const monthEndStr = `${month.slice(0, 7)}-${String(lastDayOfMonth).padStart(2, '0')}`
+      const accruals = await db.selectFrom('transactions')
+        .selectAll()
+        .where('enrollment_id', '=', req.params.id)
+        .where('account_id', '=', old_account_id)
+        .where('type', 'in', ['ACCRUAL', 'ADJUSTMENT', 'REFUND'])
+        .where('is_deleted', '=', false)
+        .where((eb) =>
+          to_month && toMonthEndStr
+            ? eb.or([
+                eb.and([
+                  eb('billing_month', '>=', castAsDate(from_month)),
+                  eb('billing_month', '<=', castAsDate(to_month)),
+                ]),
+                eb.and([
+                  eb('billing_month', 'is', null),
+                  eb('transaction_date', '>=', castAsDate(from_month)),
+                  eb('transaction_date', '<=', castAsDate(toMonthEndStr)),
+                ]),
+              ])
+            : eb.or([
+                eb('billing_month', '>=', castAsDate(from_month)),
+                eb.and([
+                  eb('billing_month', 'is', null),
+                  eb('transaction_date', '>=', castAsDate(from_month)),
+                ]),
+              ])
+        )
+        .execute()
 
-        const accruals = await db.selectFrom('transactions')
-          .selectAll()
-          .where('enrollment_id', '=', req.params.id)
-          .where('account_id', '=', old_account_id)
-          .where('type', 'in', ['ACCRUAL', 'ADJUSTMENT', 'REFUND'])
-          .where('is_deleted', '=', false)
-          .where((eb) =>
-            eb.or([
-              eb('billing_month', '=', castAsDate(month)),
-              eb.and([
-                eb('billing_month', 'is', null),
-                eb('transaction_date', '>=', castAsDate(month)),
-                eb('transaction_date', '<=', castAsDate(monthEndStr)),
-              ]),
-            ])
-          )
+      for (const tx of accruals) {
+        await db.updateTable('transactions')
+          .set({ is_deleted: true, deleted_at: now, deleted_by: deletedBy })
+          .where('id', '=', tx.id)
           .execute()
 
-        for (const tx of accruals) {
-          await db.updateTable('transactions')
-            .set({ is_deleted: true, deleted_at: now, deleted_by: deletedBy })
-            .where('id', '=', tx.id)
-            .execute()
+        await db.insertInto('transactions')
+          .values({
+            type: tx.type,
+            child_id: tx.child_id,
+            account_id: new_account_id,
+            activity_id: tx.activity_id,
+            enrollment_id: tx.enrollment_id,
+            amount: tx.amount,
+            transaction_date: toDbDateStr(tx.transaction_date),
+            billing_month: tx.billing_month ? toDbDateStr(tx.billing_month) : null,
+            note: tx.note,
+            metadata_json: { ...(tx.metadata_json as Record<string, unknown> ?? {}), rebind_from_account: old_account_id },
+            created_by: deletedBy,
+          })
+          .execute()
 
-          await db.insertInto('transactions')
-            .values({
-              type: tx.type,
-              child_id: tx.child_id,
-              account_id: new_account_id,
-              activity_id: tx.activity_id,
-              enrollment_id: tx.enrollment_id,
-              amount: tx.amount,
-              transaction_date: toDbDateStr(tx.transaction_date),
-              billing_month: tx.billing_month ? toDbDateStr(tx.billing_month) : null,
-              note: tx.note,
-              metadata_json: { ...(tx.metadata_json as Record<string, unknown> ?? {}), rebind_from_account: old_account_id },
-              created_by: deletedBy,
-            })
-            .execute()
-
-          movedCount++
-        }
+        movedCount++
       }
 
       await recalcBalance(enrollment.child_id, old_account_id)

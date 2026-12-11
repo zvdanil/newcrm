@@ -943,10 +943,18 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
               <input
                 type="checkbox"
                 checked={rebindForm.update_future}
-                onChange={(ev) => setRebindForm({ ...rebindForm, update_future: ev.target.checked })}
+                onChange={(ev) => { setRebindForm({ ...rebindForm, update_future: ev.target.checked }); setRebindWarning(null); setRebindError(null) }}
               />
               Змінити рахунок підписки для майбутніх місяців
             </label>
+
+            <p className="text-[11px] text-amber-800">
+              {rebindForm.to_month
+                ? `Період переносу: з ${rebindForm.from_month} по ${rebindForm.to_month}.`
+                : rebindForm.update_future
+                  ? `Будуть перенесені всі нарахування з ${rebindForm.from_month} і далі (включно з поточним місяцем), а також оновлено рахунок підписки.`
+                  : `Будуть перенесені нарахування лише за ${rebindForm.from_month} (рахунок підписки для майбутніх місяців не зміниться).`}
+            </p>
 
             {rebindWarning && (
               <div className="p-2 bg-red-50 border border-red-200 rounded text-xs text-red-700 space-y-1">
