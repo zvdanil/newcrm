@@ -4,7 +4,7 @@ import { authenticate, requireRole } from '../plugins/authenticate.js'
 import { recalcActivityAccruals, countWorkingDays } from '../services/billingRunService.js'
 import { recalcBalance } from '../services/balanceService.js'
 
-import { toDbDateStr } from '../services/dateUtils.js'
+import { toDbDateStr, castAsDate } from '../services/dateUtils.js'
 
 export async function enrollmentsRoutes(app: FastifyInstance) {
   // GET /api/children/:childId/enrollments
@@ -508,9 +508,9 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
 
       // Check for PAYMENT transactions on old account in the period
       if (!force) {
-        const lastDay = new Date(to_month)
-        lastDay.setUTCMonth(lastDay.getUTCMonth() + 1)
-        lastDay.setUTCDate(0)
+        const [toY, toM] = to_month.split('-').map(Number)
+        const lastDayNum = new Date(Date.UTC(toY, toM, 0)).getUTCDate()
+        const toMonthEndStr = `${to_month.slice(0, 7)}-${String(lastDayNum).padStart(2, '0')}`
 
         const payments = await db.selectFrom('transactions')
           .select(['id', 'transaction_date', 'amount', 'note'])
@@ -518,8 +518,8 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
           .where('account_id', '=', old_account_id)
           .where('type', '=', 'PAYMENT')
           .where('is_deleted', '=', false)
-          .where('transaction_date', '>=', new Date(from_month))
-          .where('transaction_date', '<=', lastDay)
+          .where('transaction_date', '>=', castAsDate(from_month))
+          .where('transaction_date', '<=', castAsDate(toMonthEndStr))
           .execute()
 
         if (payments.length > 0) {
@@ -528,7 +528,7 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
             message: `В обраному періоді є ${payments.length} оплат(и). Перенесення нарахувань без переносу оплат призведе до розбіжності балансів.`,
             payments: payments.map((p) => ({
               id: p.id,
-              date: new Date(String(p.transaction_date)).toISOString().slice(0, 10),
+              date: toDbDateStr(p.transaction_date),
               amount: Number(p.amount),
               note: p.note,
             })),
@@ -541,13 +541,26 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
       let movedCount = 0
 
       for (const month of months) {
+        const [y, m] = month.split('-').map(Number)
+        const lastDayOfMonth = new Date(Date.UTC(y, m, 0)).getUTCDate()
+        const monthEndStr = `${month.slice(0, 7)}-${String(lastDayOfMonth).padStart(2, '0')}`
+
         const accruals = await db.selectFrom('transactions')
           .selectAll()
           .where('enrollment_id', '=', req.params.id)
           .where('account_id', '=', old_account_id)
           .where('type', 'in', ['ACCRUAL', 'ADJUSTMENT', 'REFUND'])
           .where('is_deleted', '=', false)
-          .where('billing_month', '=', new Date(month))
+          .where((eb) =>
+            eb.or([
+              eb('billing_month', '=', castAsDate(month)),
+              eb.and([
+                eb('billing_month', 'is', null),
+                eb('transaction_date', '>=', castAsDate(month)),
+                eb('transaction_date', '<=', castAsDate(monthEndStr)),
+              ]),
+            ])
+          )
           .execute()
 
         for (const tx of accruals) {
@@ -564,8 +577,8 @@ export async function enrollmentsRoutes(app: FastifyInstance) {
               activity_id: tx.activity_id,
               enrollment_id: tx.enrollment_id,
               amount: tx.amount,
-              transaction_date: new Date(String(tx.transaction_date)).toISOString().slice(0, 10),
-              billing_month: tx.billing_month ? new Date(String(tx.billing_month)).toISOString().slice(0, 10) : null,
+              transaction_date: toDbDateStr(tx.transaction_date),
+              billing_month: tx.billing_month ? toDbDateStr(tx.billing_month) : null,
               note: tx.note,
               metadata_json: { ...(tx.metadata_json as Record<string, unknown> ?? {}), rebind_from_account: old_account_id },
               created_by: deletedBy,

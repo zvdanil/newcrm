@@ -289,7 +289,7 @@ async function triggerPerLessonAccrual(
   // Check if an un-deleted per-lesson ACCRUAL transaction already exists for this enrollment & date
   const existingTxs = await db
     .selectFrom('transactions')
-    .select(['id', 'amount'])
+    .select(['id', 'amount', 'account_id'])
     .where('enrollment_id', '=', enrollmentId)
     .where('type', '=', 'ACCRUAL')
     .where('transaction_date', '=', castAsDate(date))
@@ -302,23 +302,32 @@ async function triggerPerLessonAccrual(
     if (matching) {
       // If there are duplicate matching transactions, soft-delete extra duplicates
       const duplicates = existingTxs.filter(tx => tx.id !== matching.id)
+      const affectedDuplicateAccounts = new Set<string>()
       for (const dup of duplicates) {
         await db.updateTable('transactions')
           .set({ is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: createdBy })
           .where('id', '=', dup.id)
           .execute()
+        affectedDuplicateAccounts.add(dup.account_id)
       }
-      if (duplicates.length > 0) {
-        await recalcBalance(childId, accountId)
+      for (const accId of affectedDuplicateAccounts) {
+        await recalcBalance(childId, accId)
       }
       return matching.id
     }
     // Amount changed — soft delete all previous transactions for this date
+    const affectedOldAccounts = new Set<string>()
     for (const tx of existingTxs) {
       await db.updateTable('transactions')
         .set({ is_deleted: true, deleted_at: new Date().toISOString(), deleted_by: createdBy })
         .where('id', '=', tx.id)
         .execute()
+      if (tx.account_id !== accountId) {
+        affectedOldAccounts.add(tx.account_id)
+      }
+    }
+    for (const accId of affectedOldAccounts) {
+      await recalcBalance(childId, accId)
     }
   }
 
@@ -352,7 +361,7 @@ async function reversePerLessonAccrual(
 ): Promise<void> {
   const existing = await db
     .selectFrom('transactions')
-    .select('id')
+    .select(['id', 'account_id'])
     .where('enrollment_id', '=', enrollmentId)
     .where('type', '=', 'ACCRUAL')
     .where('transaction_date', '=', castAsDate(date))
@@ -362,6 +371,8 @@ async function reversePerLessonAccrual(
 
   if (existing.length === 0) return
 
+  const affectedAccounts = new Set<string>([accountId, ...existing.map((tx) => tx.account_id)])
+
   for (const tx of existing) {
     await db
       .updateTable('transactions')
@@ -370,7 +381,9 @@ async function reversePerLessonAccrual(
       .execute()
   }
 
-  await recalcBalance(childId, accountId)
+  for (const accId of affectedAccounts) {
+    await recalcBalance(childId, accId)
+  }
 }
 
 function generateDates(from: string, to: string): string[] {

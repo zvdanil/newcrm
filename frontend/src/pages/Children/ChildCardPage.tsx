@@ -584,6 +584,8 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
   const [rebindId, setRebindId]       = useState<string | null>(null)
   const [rebindForm, setRebindForm]   = useState(EMPTY_REBIND)
   const [rebindWarning, setRebindWarning] = useState<{ payments: RebindPayment[]; message: string } | null>(null)
+  const [rebindError, setRebindError]     = useState<string | null>(null)
+  const [rebindSuccessMsg, setRebindSuccessMsg] = useState<string | null>(null)
 
   interface EditEnrollmentState {
     id: string
@@ -710,18 +712,30 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
         update_future: rebindForm.update_future,
         force,
       }),
-    onSuccess: () => {
+    onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['enrollments', childId] })
       qc.invalidateQueries({ queryKey: ['balance', childId] })
       qc.invalidateQueries({ queryKey: ['ledger', childId] })
+      qc.invalidateQueries({ queryKey: ['child-month-stats', childId] })
+      qc.invalidateQueries({ queryKey: ['imbalances', childId] })
+      qc.invalidateQueries({ queryKey: ['billing-forecast', childId] })
       setRebindId(null)
       setRebindForm(EMPTY_REBIND)
       setRebindWarning(null)
+      setRebindError(null)
+      const msg = res.moved_count > 0
+        ? `Перенесено нарахувань: ${res.moved_count}${res.updated_enrollment ? ' · рахунок підписки оновлено' : ''}`
+        : `Нарахувань за обраний період не знайдено${res.updated_enrollment ? ' · рахунок підписки оновлено' : ''}`
+      setRebindSuccessMsg(msg)
+      setTimeout(() => setRebindSuccessMsg(null), 6000)
     },
     onError: (err: unknown) => {
       const data = (err as { response?: { data?: { error?: string; payments?: RebindPayment[]; message?: string } } }).response?.data
       if (data?.error === 'HasPayments') {
         setRebindWarning({ payments: data.payments ?? [], message: data.message ?? '' })
+        setRebindError(null)
+      } else {
+        setRebindError(data?.message ?? 'Помилка при зміні рахунку')
       }
     },
   })
@@ -896,7 +910,7 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
                 <label className="block text-xs text-gray-500 mb-0.5">Новий рахунок</label>
                 <select
                   value={rebindForm.new_account_id}
-                  onChange={(ev) => { setRebindForm({ ...rebindForm, new_account_id: ev.target.value }); setRebindWarning(null) }}
+                  onChange={(ev) => { setRebindForm({ ...rebindForm, new_account_id: ev.target.value }); setRebindWarning(null); setRebindError(null) }}
                   className="rounded border-gray-300 text-xs shadow-sm focus:border-iris-500 focus:ring-iris-500"
                 >
                   <option value="">— оберіть —</option>
@@ -910,7 +924,7 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
                 <input
                   type="month"
                   value={rebindForm.from_month}
-                  onChange={(ev) => { setRebindForm({ ...rebindForm, from_month: ev.target.value }); setRebindWarning(null) }}
+                  onChange={(ev) => { setRebindForm({ ...rebindForm, from_month: ev.target.value }); setRebindWarning(null); setRebindError(null) }}
                   className="rounded border-gray-300 text-xs shadow-sm focus:border-iris-500 focus:ring-iris-500"
                 />
               </div>
@@ -919,7 +933,7 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
                 <input
                   type="month"
                   value={rebindForm.to_month}
-                  onChange={(ev) => { setRebindForm({ ...rebindForm, to_month: ev.target.value }); setRebindWarning(null) }}
+                  onChange={(ev) => { setRebindForm({ ...rebindForm, to_month: ev.target.value }); setRebindWarning(null); setRebindError(null) }}
                   className="rounded border-gray-300 text-xs shadow-sm focus:border-iris-500 focus:ring-iris-500"
                 />
               </div>
@@ -949,6 +963,8 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
               </div>
             )}
 
+            {rebindError && <p className="text-xs text-red-600">{rebindError}</p>}
+
             <div className="flex gap-2">
               {rebindWarning ? (
                 <button
@@ -971,7 +987,7 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
                 </button>
               )}
               <button
-                onClick={() => { setRebindId(null); setRebindForm(EMPTY_REBIND); setRebindWarning(null) }}
+                onClick={() => { setRebindId(null); setRebindForm(EMPTY_REBIND); setRebindWarning(null); setRebindError(null) }}
                 className="text-xs px-2 py-1 text-gray-500 hover:text-gray-900"
               >
                 Скасувати
@@ -1175,7 +1191,7 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
                           редагувати
                         </button>
                         <button
-                          onClick={() => { setRebindId(e.id); setRebindForm({ ...EMPTY_REBIND, from_month: TODAY.slice(0, 7) }); setRebindWarning(null) }}
+                          onClick={() => { setRebindId(e.id); setRebindForm({ ...EMPTY_REBIND, from_month: TODAY.slice(0, 7) }); setRebindWarning(null); setRebindError(null) }}
                           className="hover:text-amber-600 transition-colors">рахунок</button>
                       </>
                     )}
@@ -1268,6 +1284,16 @@ function EnrollmentsBlock({ childId, canEdit, canEditTariffs, viewedYm }: { chil
             <span>{tariffSuccessMsg}</span>
           </div>
           <button onClick={() => setTariffSuccessMsg(null)} className="text-emerald-500 hover:text-emerald-800 text-xs font-bold">✕</button>
+        </div>
+      )}
+
+      {rebindSuccessMsg && (
+        <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs font-medium text-emerald-800 flex items-center justify-between transition-all">
+          <div className="flex items-center gap-2">
+            <span className="text-emerald-600 text-sm font-bold">✓</span>
+            <span>{rebindSuccessMsg}</span>
+          </div>
+          <button onClick={() => setRebindSuccessMsg(null)} className="text-emerald-500 hover:text-emerald-800 text-xs font-bold">✕</button>
         </div>
       )}
 
